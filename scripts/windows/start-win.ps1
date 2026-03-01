@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Distro = "Ubuntu",
     [string]$Model,
     [int]$LoopInterval,
@@ -21,13 +21,11 @@ function Assert-WslAvailable {
 function Get-RepoPaths {
     $repoWin = (Resolve-Path (Join-Path $PSScriptRoot "..\\..")).Path
     $repoWinForWsl = $repoWin -replace "\\", "/"
-    $repoWslRaw = & wsl.exe wslpath -a "$repoWinForWsl"
-    if (-not $repoWslRaw) {
-        throw "Failed to convert repository path to WSL path."
-    }
-    $repoWsl = $repoWslRaw.Trim()
-    if (-not $repoWsl) {
-        throw "Failed to convert repository path to WSL path."
+    $repoWslRaw = & wsl.exe -d $Distro wslpath -a "$repoWinForWsl"
+    $repoWslCode = $LASTEXITCODE
+    $repoWsl = @($repoWslRaw | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^/' }) | Select-Object -Last 1
+    if ($repoWslCode -ne 0 -or -not $repoWsl) {
+        throw "Failed to convert repository path to WSL path for distro '$Distro'. Ensure WSL distro is installed/running: wsl -l -v"
     }
     return @{
         RepoWin = $repoWin
@@ -42,17 +40,25 @@ function Invoke-WslCommand {
         [switch]$IgnoreExitCode
     )
 
-    $output = & wsl.exe -d $Distro --cd $RepoWsl bash -lc $Command 2>&1
-    $code = $LASTEXITCODE
-    if ($output) {
-        foreach ($line in $output) {
-            Write-Host $line
+    $oldNativeErrorPref = $global:PSNativeCommandUseErrorActionPreference
+    $global:PSNativeCommandUseErrorActionPreference = $false
+    try {
+        $output = & wsl.exe -d $Distro --cd $RepoWsl bash -lc "$Command" 2>&1
+        $code = $LASTEXITCODE
+
+        if ($output) {
+            foreach ($line in $output) {
+                Write-Host $line
+            }
         }
+        if (-not $IgnoreExitCode -and $code -ne 0) {
+            throw "WSL command failed ($code): $Command"
+        }
+        return $code
     }
-    if (-not $IgnoreExitCode -and $code -ne 0) {
-        throw "WSL command failed ($code): $Command"
+    finally {
+        $global:PSNativeCommandUseErrorActionPreference = $oldNativeErrorPref
     }
-    return $code
 }
 
 function Write-AutoLoopEnv {
@@ -73,6 +79,37 @@ function Write-AutoLoopEnv {
     Write-Host "Wrote env file: $envFile"
 }
 
+function Get-WslEnvValue {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoWsl,
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+
+    $oldNativeErrorPref = $global:PSNativeCommandUseErrorActionPreference
+    $global:PSNativeCommandUseErrorActionPreference = $false
+    try {
+        # Read from WSL user env file first; fallback to current WSL shell env.
+        $fileRaw = & wsl.exe -d $Distro --cd $RepoWsl bash -lc "cat ~/.config/environment.d/10-codex-crs.conf 2>/dev/null || true" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $fileRaw) {
+            $pattern = "^{0}=(.*)$" -f [regex]::Escape($Name)
+            foreach ($line in @($fileRaw)) {
+                if ($line -match $pattern) {
+                    return $Matches[1].Trim()
+                }
+            }
+        }
+
+        $envRaw = & wsl.exe -d $Distro --cd $RepoWsl bash -lc "printenv $Name 2>/dev/null || true" 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            return ""
+        }
+        return (@($envRaw) -join "`n").Trim()
+    }
+    finally {
+        $global:PSNativeCommandUseErrorActionPreference = $oldNativeErrorPref
+    }
+}
+
 Assert-WslAvailable
 $paths = Get-RepoPaths
 $repoWin = $paths.RepoWin
@@ -91,6 +128,11 @@ if ($PSBoundParameters.ContainsKey("CooldownSeconds")) { $envLines += "COOLDOWN_
 if ($PSBoundParameters.ContainsKey("LimitWaitSeconds")) { $envLines += "LIMIT_WAIT_SECONDS=$LimitWaitSeconds" }
 if ($PSBoundParameters.ContainsKey("MaxLogs")) { $envLines += "MAX_LOGS=$MaxLogs" }
 if ($PSBoundParameters.ContainsKey("CodexSandboxMode")) { $envLines += "CODEX_SANDBOX_MODE=$CodexSandboxMode" }
+
+$crsKey = Get-WslEnvValue -RepoWsl $repoWsl -Name "CRS_OAI_KEY"
+if ($crsKey) {
+    $envLines += "CRS_OAI_KEY=$crsKey"
+}
 
 Write-AutoLoopEnv -RepoWin $repoWin -EnvLines $envLines
 
@@ -130,3 +172,6 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host ""
 Write-Host "Use .\scripts\windows\status-win.ps1 to inspect daemon and loop status."
 exit 0
+
+
+

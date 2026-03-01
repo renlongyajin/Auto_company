@@ -23,6 +23,8 @@
 #   COOLDOWN_SECONDS=300        # Cooldown after circuit break
 #   LIMIT_WAIT_SECONDS=3600     # Wait on usage limit
 #   MAX_LOGS=200                # Max cycle logs to keep
+#   PARALLEL_PLANNING=1         # Enable 2 parallel read-only planning workers
+#   PLAN_TIMEOUT_SECONDS=180    # Timeout per planning worker
 # ============================================================
 
 set -euo pipefail
@@ -48,6 +50,8 @@ MAX_CONSECUTIVE_ERRORS="${MAX_CONSECUTIVE_ERRORS:-5}"
 COOLDOWN_SECONDS="${COOLDOWN_SECONDS:-300}"
 LIMIT_WAIT_SECONDS="${LIMIT_WAIT_SECONDS:-3600}"
 MAX_LOGS="${MAX_LOGS:-200}"
+PARALLEL_PLANNING="${PARALLEL_PLANNING:-1}"
+PLAN_TIMEOUT_SECONDS="${PLAN_TIMEOUT_SECONDS:-180}"
 RESOLVED_CODEX_BIN=""
 
 # Keep Agent Teams compatibility for legacy prompts/config.
@@ -287,6 +291,79 @@ run_codex_cycle() {
     rm -f "$timeout_flag"
 }
 
+run_codex_plan_worker() {
+    local worker_name="$1"
+    local worker_prompt="$2"
+    local report_file="$3"
+    local output_file timeout_flag message_file
+
+    output_file=$(mktemp)
+    timeout_flag=$(mktemp)
+    message_file=$(mktemp)
+
+    set +e
+    (
+        cd "$PROJECT_DIR" || exit 1
+        local codex_cmd=("$RESOLVED_CODEX_BIN" "exec" "-c" "sandbox_mode=\"read-only\"" "-o" "$message_file")
+        if [ -n "$MODEL" ]; then
+            codex_cmd+=("-m" "$MODEL")
+        fi
+        codex_cmd+=("$worker_prompt")
+        "${codex_cmd[@]}"
+    ) > "$output_file" 2>&1 &
+    local codex_pid=$!
+
+    (
+        sleep "$PLAN_TIMEOUT_SECONDS"
+        if kill -0 "$codex_pid" 2>/dev/null; then
+            echo "1" > "$timeout_flag"
+            kill -TERM "$codex_pid" 2>/dev/null || true
+            sleep 3
+            kill -KILL "$codex_pid" 2>/dev/null || true
+        fi
+    ) &
+    local watchdog_pid=$!
+
+    wait "$codex_pid"
+    local exit_code=$?
+
+    kill "$watchdog_pid" 2>/dev/null || true
+    wait "$watchdog_pid" 2>/dev/null || true
+    set -e
+
+    local output result timed_out status summary
+    output=$(cat "$output_file")
+    result=$(cat "$message_file" 2>/dev/null || true)
+    timed_out=0
+    if [ -s "$timeout_flag" ]; then
+        timed_out=1
+        exit_code=124
+    fi
+
+    status="ok"
+    if [ "$timed_out" -eq 1 ]; then
+        status="timeout"
+    elif [ "$exit_code" -ne 0 ]; then
+        status="error:$exit_code"
+    fi
+
+    summary=$(printf "%s" "$result" | head -c 2200)
+    if [ -z "$summary" ]; then
+        summary=$(printf "%s" "$output" | head -c 2200)
+    fi
+
+    {
+        echo "### Worker ${worker_name}"
+        echo "- status: ${status}"
+        echo "- timeout_s: ${PLAN_TIMEOUT_SECONDS}"
+        echo ""
+        echo "${summary}"
+        echo ""
+    } > "$report_file"
+
+    rm -f "$output_file" "$message_file" "$timeout_flag"
+}
+
 extract_cycle_metadata() {
     RESULT_TEXT=""
     CYCLE_COST="N/A"
@@ -356,6 +433,11 @@ if [ -n "$codex_version" ]; then
     log "Codex version: $codex_version"
 fi
 log "Interval: ${LOOP_INTERVAL}s | Timeout: ${CYCLE_TIMEOUT_SECONDS}s | Breaker: ${MAX_CONSECUTIVE_ERRORS} errors"
+if [ "$PARALLEL_PLANNING" = "1" ]; then
+    log "Parallel planning: enabled (2 workers, read-only, timeout ${PLAN_TIMEOUT_SECONDS}s)"
+else
+    log "Parallel planning: disabled"
+fi
 
 # === Main Loop ===
 
@@ -400,6 +482,64 @@ $CONSENSUS
 ---
 
 This is Cycle #$loop_count. Act decisively."
+
+    if [ "$PARALLEL_PLANNING" = "1" ]; then
+        plan_dir=$(mktemp -d)
+        plan_a="$plan_dir/worker-market.md"
+        plan_b="$plan_dir/worker-technical.md"
+
+        worker_prompt_a="You are parallel planning worker A (market/product). Read-only only: do not modify any files, do not run destructive commands.
+
+Goal:
+1) Identify the fastest viable milestone for this cycle.
+2) Provide a prioritized checklist with acceptance criteria.
+3) List top 3 risks and mitigations.
+
+Context:
+$PROMPT
+
+Current consensus:
+$CONSENSUS
+
+Return concise markdown only."
+
+        worker_prompt_b="You are parallel planning worker B (engineering/execution). Read-only only: do not modify any files, do not run destructive commands.
+
+Goal:
+1) Propose the smallest implementation slice to ship this cycle.
+2) Give concrete file-level change plan and test plan.
+3) Call out blockers that require user input/secrets.
+
+Context:
+$PROMPT
+
+Current consensus:
+$CONSENSUS
+
+Return concise markdown only."
+
+        log_cycle "$loop_count" "PLAN" "Starting parallel planning workers..."
+        run_codex_plan_worker "A-Market" "$worker_prompt_a" "$plan_a" &
+        worker_a_pid=$!
+        run_codex_plan_worker "B-Technical" "$worker_prompt_b" "$plan_b" &
+        worker_b_pid=$!
+        wait "$worker_a_pid" || true
+        wait "$worker_b_pid" || true
+
+        parallel_context=$(cat "$plan_a" "$plan_b")
+        rm -rf "$plan_dir"
+        log_cycle "$loop_count" "PLAN" "Parallel planning workers completed."
+
+        FULL_PROMPT="$FULL_PROMPT
+
+---
+
+## Parallel Planning Inputs (read-only workers)
+
+$parallel_context
+
+Use these as inputs. All repository writes must be performed in this main execution only."
+    fi
 
     # Run Codex in headless mode with per-cycle timeout
     run_codex_cycle "$FULL_PROMPT"

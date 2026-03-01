@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Distro = "Ubuntu"
 )
 
@@ -14,14 +14,15 @@ Assert-WslAvailable
 
 $repoWin = (Resolve-Path (Join-Path $PSScriptRoot "..\\..")).Path
 $repoWinForWsl = $repoWin -replace "\\", "/"
-$repoWslRaw = & wsl.exe wslpath -a "$repoWinForWsl"
-if (-not $repoWslRaw) {
-    throw "Failed to convert repository path to WSL path."
-}
-$repoWsl = $repoWslRaw.Trim()
-if (-not $repoWsl) {
-    throw "Failed to convert repository path to WSL path."
+$repoWslRaw = & wsl.exe -d $Distro wslpath -a "$repoWinForWsl"
+$repoWslCode = $LASTEXITCODE
+$repoWsl = @($repoWslRaw | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^/' }) | Select-Object -Last 1
+if ($repoWslCode -ne 0 -or -not $repoWsl) {
+    throw "Failed to convert repository path to WSL path for distro '$Distro'. Ensure WSL distro is installed/running: wsl -l -v"
 }
 
 & wsl.exe -d $Distro --cd $repoWsl bash -lc "make last"
 exit $LASTEXITCODE
+
+
+

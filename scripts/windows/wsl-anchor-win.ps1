@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidateSet("start", "stop", "status", "run")]
     [string]$Action = "status",
     [string]$Distro = "Ubuntu",
@@ -24,13 +24,11 @@ function Resolve-RepoWslPath {
     }
 
     $repoWinForWsl = $repoWin -replace "\\", "/"
-    $repoWslRaw = & wsl.exe wslpath -a "$repoWinForWsl"
-    if (-not $repoWslRaw) {
-        throw "Failed to convert repository path to WSL path."
-    }
-    $repoWsl = $repoWslRaw.Trim()
-    if (-not $repoWsl) {
-        throw "Failed to convert repository path to WSL path."
+    $repoWslRaw = & wsl.exe -d $Distro wslpath -a "$repoWinForWsl"
+    $repoWslCode = $LASTEXITCODE
+    $repoWsl = @($repoWslRaw | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^/' }) | Select-Object -Last 1
+    if ($repoWslCode -ne 0 -or -not $repoWsl) {
+        throw "Failed to convert repository path to WSL path for distro '$Distro'. Ensure WSL distro is installed/running: wsl -l -v"
     }
     return $repoWsl
 }
@@ -152,3 +150,6 @@ switch ($Action) {
         exit 0
     }
 }
+
+
+
